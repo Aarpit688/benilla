@@ -10,6 +10,7 @@
 //!
 //! `bind <COMMAND> [key...]` replaces the command's key list; no tokens means unbound, an absent
 //! command keeps its defaults. Tokens are canonical chord strings and never contain spaces.
+//! A command may (`SetBinding` stores any string, `0x4b7490`): a tab then ends its name.
 //! Deviation: the reference saves a full snapshot (`bindings-cache.wtf`); a diff is stored
 //! because a full snapshot would leave every command added later unbound for a saved file.
 
@@ -52,6 +53,9 @@ pub(crate) fn to_diff(snapshot: &[(String, Vec<String>)], defaults: &[KeyBinding
         }
         out.push_str("bind ");
         out.push_str(&name);
+        if name.contains(char::is_whitespace) {
+            out.push('\t');
+        }
         for k in keys {
             out.push(' ');
             out.push_str(&k);
@@ -62,22 +66,30 @@ pub(crate) fn to_diff(snapshot: &[(String, Vec<String>)], defaults: &[KeyBinding
 }
 
 /// Parse a diff file into `(command, keys)` overrides; unknown commands are kept, malformed lines
-/// skipped.
+/// skipped. A tab ends a command name that holds spaces, else the name is the first token.
 pub(crate) fn from_diff(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let Some(rest) = line
+            .trim_start()
+            .strip_prefix("bind")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+        else {
             continue;
-        }
-        let mut it = line.split_whitespace();
-        if it.next() != Some("bind") {
+        };
+        let rest = rest.trim_start();
+        let Some((name, keys)) = rest
+            .rsplit_once('\t')
+            .or_else(|| rest.split_once(char::is_whitespace))
+            .or_else(|| (!rest.is_empty()).then_some((rest, "")))
+        else {
             continue;
-        }
-        let Some(name) = it.next() else { continue };
+        };
         out.push((
             name.to_ascii_uppercase(),
-            it.map(|t| t.to_ascii_uppercase()).collect(),
+            keys.split_whitespace()
+                .map(str::to_ascii_uppercase)
+                .collect(),
         ));
     }
     out
@@ -228,6 +240,58 @@ mod tests {
         assert!(
             keys(&resolved, "STRAFELEFT").is_empty(),
             "Q was stolen by the unknown command's line"
+        );
+    }
+
+    /// A command may hold spaces (`0x4b7490` stores any string): its keys come back after a
+    /// restart, through the diff and through the cache form, and an unbound one stays unbound.
+    #[test]
+    fn a_command_name_with_spaces_round_trips() {
+        let table = vec![
+            (
+                "MY ADDON TOGGLE".to_string(),
+                vec!["ALT-G".into(), "F".into()],
+            ),
+            ("OTHER ONE".to_string(), vec![]),
+            ("JUMP".to_string(), vec!["SPACE".into()]),
+        ];
+        let mut with_other = defaults();
+        with_other.push(("X".into(), "OTHER ONE".into()));
+        let text = to_diff(&table, &with_other);
+        assert!(text.contains("bind MY ADDON TOGGLE\t ALT-G F\n"));
+        assert!(text.contains("bind OTHER ONE\t\n"));
+        assert!(
+            text.contains("bind JUMP SPACE\n"),
+            "other lines keep their form"
+        );
+
+        let read = from_diff(&text);
+        assert!(table.iter().all(|row| read.contains(row)), "{read:?}");
+        let resolved = resolve(&read, &with_other);
+        assert_eq!(keys(&resolved, "MY ADDON TOGGLE"), ["ALT-G", "F"]);
+        assert!(keys(&resolved, "OTHER ONE").is_empty());
+        assert_eq!(keys(&resolved, "JUMP"), ["SPACE"]);
+
+        let cache = to_cache(&read, &with_other);
+        assert!(cache.contains("bind ALT-G MY ADDON TOGGLE\r\n"));
+        let back = from_diff(&from_cache(&cache, &with_other).expect("keys bound"));
+        assert_eq!(
+            keys(&resolve(&back, &with_other), "MY ADDON TOGGLE"),
+            ["ALT-G", "F"]
+        );
+    }
+
+    /// Files saved before names could hold spaces have no tab and read as they did.
+    #[test]
+    fn a_file_without_tabs_reads_as_before() {
+        assert_eq!(
+            from_diff(
+                "bind MOVEFORWARD  W UP \r\n  bind TOGGLESHEATH\nbind\nbind \nbinding JUMP F\n"
+            ),
+            vec![
+                ("MOVEFORWARD".to_string(), vec!["W".into(), "UP".into()]),
+                ("TOGGLESHEATH".to_string(), vec![]),
+            ]
         );
     }
 
